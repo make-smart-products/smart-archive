@@ -1,9 +1,9 @@
 package zipengine
 
 import (
-	"archive/zip"
 	"context"
 	"errors"
+	zip "go.foxforensics.eu/go-zip/zip"
 	"os"
 	"path/filepath"
 	"testing"

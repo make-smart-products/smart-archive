@@ -2,8 +2,8 @@
 package zipengine
 
 import (
-	"archive/zip"
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -14,15 +14,26 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	zip "go.foxforensics.eu/go-zip/zip"
 )
 
 const MaxEntries = 100000
 const MaxUnpacked uint64 = 16 << 30
 
+// The AES reader authenticates the ciphertext before exposing data. Bound its
+// per-entry working set; leave headroom for deflate's worst-case expansion.
+const MaxAESCompressed uint64 = 128 << 20
+const MaxAESInput uint64 = 120 << 20
+
+var ErrPasswordRequired = errors.New("введите пароль архива")
+var ErrInvalidPassword = errors.New("неверный пароль или повреждённый зашифрованный файл")
+
 type Entry struct {
 	Name      string
 	Bytes     uint64
 	Directory bool
+	Encrypted bool
 }
 
 func validName(name string) bool {
@@ -97,8 +108,14 @@ func validate(ctx context.Context, files []*zip.File) ([]Entry, error) {
 		if !validName(name) || (!mode.IsRegular() && !mode.IsDir()) || mode.IsDir() != dir || (dir && f.UncompressedSize64 != 0) {
 			return nil, fmt.Errorf("unsupported or unsafe archive entry %q", f.Name)
 		}
-		if f.Flags&1 != 0 {
-			return nil, fmt.Errorf("encrypted entry is not supported: %q", name)
+		encrypted := f.IsEncrypted()
+		if !encrypted && hasAESField(f.Extra) {
+			return nil, errors.New("повреждён флаг шифрования ZIP")
+		}
+		if encrypted {
+			if err := validateAES(f, dir); err != nil {
+				return nil, fmt.Errorf("%q: %w", name, err)
+			}
 		}
 		if f.Method != zip.Store && f.Method != zip.Deflate {
 			return nil, fmt.Errorf("unsupported compression: %q", name)
@@ -124,11 +141,66 @@ func validate(ctx context.Context, files []*zip.File) ([]Entry, error) {
 			return nil, errors.New("unpacked size limit exceeded")
 		}
 		total += f.UncompressedSize64
-		e := Entry{name, f.UncompressedSize64, dir}
+		e := Entry{Name: name, Bytes: f.UncompressedSize64, Directory: dir, Encrypted: encrypted}
 		seen[key] = e
 		entries = append(entries, e)
 	}
 	return entries, nil
+}
+
+func hasAESField(extra []byte) bool {
+	for len(extra) >= 4 {
+		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+		if id == 0x9901 {
+			return true
+		}
+		if n > len(extra)-4 {
+			return false
+		}
+		extra = extra[4+n:]
+	}
+	return false
+}
+
+func validateAES(f *zip.File, dir bool) error {
+	if dir || f.Flags&((1<<6)|(1<<13)) != 0 {
+		return errors.New("поддерживается только WinZip AES-256")
+	}
+	extra, found := f.Extra, false
+	for len(extra) >= 4 {
+		id, n := binary.LittleEndian.Uint16(extra), int(binary.LittleEndian.Uint16(extra[2:]))
+		if n > len(extra)-4 {
+			return errors.New("повреждён заголовок ZIP")
+		}
+		data := extra[4 : 4+n]
+		if id == 0x9901 {
+			if found || len(data) != 7 || (data[0] != 1 && data[0] != 2) ||
+				data[1] != 0 || string(data[2:4]) != "AE" || data[4] != 3 ||
+				binary.LittleEndian.Uint16(data[5:]) != f.Method {
+				return errors.New("поддерживается только WinZip AES-256")
+			}
+			found = true
+		}
+		extra = extra[4+n:]
+	}
+	if !found || f.CompressedSize64 < 28 {
+		return errors.New("поддерживается только WinZip AES-256")
+	}
+	if f.CompressedSize64 > MaxAESCompressed {
+		return errors.New("зашифрованная запись превышает 128 МиБ в сжатом виде")
+	}
+	return nil
+}
+
+// ValidateNewPassword is for creation only. Reading also accepts short
+// passwords used by other tools.
+func ValidateNewPassword(password string) error {
+	if !utf8.ValidString(password) || len(password) > 1024 ||
+		utf8.RuneCountInString(strings.TrimSpace(password)) < 12 ||
+		strings.IndexFunc(password, unicode.IsControl) >= 0 {
+		return errors.New("пароль должен содержать не менее 12 символов без управляющих знаков")
+	}
+	return nil
 }
 
 type contextReader struct {
@@ -154,17 +226,38 @@ func copyExact(ctx context.Context, d io.Writer, s io.Reader, n uint64) error {
 	return ctx.Err()
 }
 
-func readEntry(ctx context.Context, d io.Writer, f *zip.File) error {
+func readEntry(ctx context.Context, d io.Writer, f *zip.File, password string) error {
+	if f.IsEncrypted() {
+		if password == "" {
+			return ErrPasswordRequired
+		}
+		if len(password) > 1024 {
+			return ErrInvalidPassword
+		}
+		f.SetPassword(password)
+		// Keep authenticated buffering enabled. Do not emit plaintext before MAC verification.
+	}
 	src, err := f.Open()
 	if err != nil {
-		return err
+		return archiveReadError(err)
 	}
 	defer src.Close()
-	return copyExact(ctx, d, src, f.UncompressedSize64)
+	return archiveReadError(copyExact(ctx, d, src, f.UncompressedSize64))
 }
 
-// Test reads every regular entry to EOF to verify its size and CRC.
+func archiveReadError(err error) error {
+	if errors.Is(err, zip.ErrPassword) || errors.Is(err, zip.ErrAuthentication) || errors.Is(err, zip.ErrDecryption) {
+		return ErrInvalidPassword
+	}
+	return err
+}
+
+// Test reads every regular entry to EOF.
 func Test(ctx context.Context, filename string) error {
+	return TestWithPassword(ctx, filename, "")
+}
+
+func TestWithPassword(ctx context.Context, filename, password string) error {
 	z, entries, err := inspect(ctx, filename)
 	if err != nil {
 		return err
@@ -172,7 +265,7 @@ func Test(ctx context.Context, filename string) error {
 	defer z.Close()
 	for i, e := range entries {
 		if !e.Directory {
-			if err := readEntry(ctx, io.Discard, z.File[i]); err != nil {
+			if err := readEntry(ctx, io.Discard, z.File[i], password); err != nil {
 				return fmt.Errorf("%q: %w", e.Name, err)
 			}
 		}
@@ -182,6 +275,10 @@ func Test(ctx context.Context, filename string) error {
 
 // Extract publishes a new directory after all entries have passed verification.
 func Extract(ctx context.Context, filename, dest string) error {
+	return ExtractWithPassword(ctx, filename, dest, "")
+}
+
+func ExtractWithPassword(ctx context.Context, filename, dest, password string) error {
 	z, entries, err := inspect(ctx, filename)
 	if err != nil {
 		return err
@@ -228,7 +325,7 @@ func Extract(ctx context.Context, filename, dest string) error {
 		if err != nil {
 			return err
 		}
-		writeErr := readEntry(ctx, out, z.File[i])
+		writeErr := readEntry(ctx, out, z.File[i], password)
 		closeErr := out.Close()
 		if err := errors.Join(writeErr, closeErr); err != nil {
 			return fmt.Errorf("%q: %w", e.Name, err)
@@ -243,12 +340,28 @@ func Extract(ctx context.Context, filename, dest string) error {
 	return publishNew(stage, dest)
 }
 
-// Create adds the contents of a source directory to a new ZIP file.
+// Create adds a regular file or the contents of a directory to a new ZIP.
 func Create(ctx context.Context, source, filename string) error {
+	return CreateWithPassword(ctx, source, filename, "")
+}
+
+func CreateWithPassword(ctx context.Context, source, filename, password string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	source, err := filepath.EvalSymlinks(source)
+	if password != "" {
+		if err := ValidateNewPassword(password); err != nil {
+			return err
+		}
+	}
+	original, err := os.Lstat(source)
+	if err != nil {
+		return err
+	}
+	if !original.IsDir() && !original.Mode().IsRegular() {
+		return errors.New("выберите обычный файл или папку, не ссылку")
+	}
+	source, err = filepath.EvalSymlinks(source)
 	if err != nil {
 		return err
 	}
@@ -265,7 +378,7 @@ func Create(ctx context.Context, source, filename string) error {
 		return err
 	}
 	filename = filepath.Join(parent, filepath.Base(filename))
-	if rel, err := filepath.Rel(source, filename); err == nil && filepath.IsLocal(rel) {
+	if rel, err := filepath.Rel(source, filename); original.IsDir() && err == nil && filepath.IsLocal(rel) {
 		return errors.New("place ZIP outside the source directory")
 	}
 	if _, err := os.Lstat(filename); !errors.Is(err, os.ErrNotExist) {
@@ -274,7 +387,11 @@ func Create(ctx context.Context, source, filename string) error {
 		}
 		return err
 	}
-	root, err := os.OpenRoot(source)
+	rootPath := source
+	if !original.IsDir() {
+		rootPath = filepath.Dir(source)
+	}
+	root, err := os.OpenRoot(rootPath)
 	if err != nil {
 		return err
 	}
@@ -287,8 +404,8 @@ func Create(ctx context.Context, source, filename string) error {
 	defer out.Close()
 	w := zip.NewWriter(out)
 	var total uint64
-	count := 0
-	walkErr := fs.WalkDir(root.FS(), ".", func(name string, d fs.DirEntry, walkErr error) error {
+	count, regularCount := 0, 0
+	appendEntry := func(name string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
@@ -325,6 +442,10 @@ func Create(ctx context.Context, source, filename string) error {
 		if i.Size() < 0 || uint64(i.Size()) > MaxUnpacked-total {
 			return errors.New("unpacked size limit exceeded")
 		}
+		if password != "" && uint64(i.Size()) > MaxAESInput {
+			return fmt.Errorf("%q: лимит файла при создании ZIP с паролем — 120 МиБ", name)
+		}
+		regularCount++
 		total += uint64(i.Size())
 		h.Method = zip.Deflate
 		s, err := root.FS().Open(name)
@@ -332,19 +453,40 @@ func Create(ctx context.Context, source, filename string) error {
 			return err
 		}
 		defer s.Close()
-		dst, err := w.CreateHeader(h)
+		opened, err := s.Stat()
+		if err != nil {
+			return err
+		}
+		if !opened.Mode().IsRegular() || !os.SameFile(i, opened) {
+			return fmt.Errorf("исходный файл изменился: %q", name)
+		}
+		var dst io.Writer
+		if password == "" {
+			dst, err = w.CreateHeader(h)
+		} else {
+			dst, err = w.Encrypt(name, password, zip.AES256Encryption)
+		}
 		if err != nil {
 			return err
 		}
 		return copyExact(ctx, dst, s, uint64(i.Size()))
-	})
+	}
+	var walkErr error
+	if original.IsDir() {
+		walkErr = fs.WalkDir(root.FS(), ".", appendEntry)
+	} else {
+		walkErr = appendEntry(filepath.Base(source), fs.FileInfoToDirEntry(original), nil)
+	}
+	if walkErr == nil && password != "" && regularCount == 0 {
+		walkErr = errors.New("в папке нет файлов для шифрования")
+	}
 	if err := errors.Join(walkErr, w.Close(), out.Close()); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	if _, err := List(ctx, out.Name()); err != nil {
+	if err := TestWithPassword(ctx, out.Name(), password); err != nil {
 		return err
 	}
 	return publishNew(out.Name(), filename)

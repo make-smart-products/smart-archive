@@ -1,0 +1,4 @@
+go.foxforensics.eu/go-zip v1.0.0 h1:teW4vFMvzsn55wuTW8LJ366JAgepx7okwaSVWQXQYVQ=
+go.foxforensics.eu/go-zip v1.0.0/go.mod h1:FI691nzuuOoH1xA8791KfmuAQQVxT8obVg66p0n/DGQ=
+golang.org/x/crypto v0.53.0 h1:QZ4Muo8THX6CizN2vPPd5fBGHyogrdK9fG4wLPFUsto=
+golang.org/x/crypto v0.53.0/go.mod h1:DNLU434OwVakk9PzuwV8w62mAJpRJL3vsgcfp4Qnsio=

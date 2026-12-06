@@ -25,16 +25,18 @@ import (
 var files embed.FS
 
 type Archive struct {
-	Path    string
-	Name    string
-	Entries []zipengine.Entry
-	Count   int
+	Path      string
+	Name      string
+	Entries   []zipengine.Entry
+	Count     int
+	Encrypted bool
 }
 type App struct {
 	ctx     context.Context
 	mu      sync.Mutex
 	current *Archive
 	initial string
+	source  string
 }
 
 func downloads() string {
@@ -74,7 +76,11 @@ func readArchive(ctx context.Context, p string) (*Archive, error) {
 	if entries == nil {
 		entries = []zipengine.Entry{}
 	}
-	return &Archive{a, filepath.Base(a), entries, len(entries)}, nil
+	result := &Archive{Path: a, Name: filepath.Base(a), Entries: entries, Count: len(entries)}
+	for _, entry := range entries {
+		result.Encrypted = result.Encrypted || entry.Encrypted
+	}
+	return result, nil
 }
 func (a *App) InitialArchive() (*Archive, error) {
 	a.mu.Lock()
@@ -104,7 +110,90 @@ func (a *App) ChooseArchive() (*Archive, error) {
 	a.current = v
 	return v, nil
 }
-func (a *App) Verify() error {
+
+// ChooseSource confines creation to a source selected through Windows' dialog.
+func (a *App) ChooseSource(folder bool) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	dir := downloads()
+	if a.source != "" {
+		previous := filepath.Dir(a.source)
+		if info, err := os.Stat(previous); err == nil && info.IsDir() {
+			dir = previous
+		}
+	}
+	o := wr.OpenDialogOptions{DefaultDirectory: dir}
+	var p string
+	var err error
+	if folder {
+		o.Title = "Выберите папку для архива"
+		p, err = wr.OpenDirectoryDialog(a.ctx, o)
+	} else {
+		o.Title = "Выберите файл для архива"
+		p, err = wr.OpenFileDialog(a.ctx, o)
+	}
+	if err != nil || p == "" {
+		return "", err
+	}
+	info, err := os.Lstat(p)
+	if err != nil {
+		return "", err
+	}
+	if (folder && !info.IsDir()) || (!folder && !info.Mode().IsRegular()) {
+		return "", errors.New("Выберите обычный файл или папку, не ссылку.")
+	}
+	a.source = p
+	return p, nil
+}
+
+func createPassword(protected bool, password, confirm string) (string, error) {
+	if !protected {
+		return "", nil
+	}
+	if password != confirm {
+		return "", errors.New("Пароли не совпадают.")
+	}
+	if err := zipengine.ValidateNewPassword(password); err != nil {
+		return "", err
+	}
+	return password, nil
+}
+
+// CreateArchive saves to a native file-picker destination. The backend never
+// trusts the WebView to choose an arbitrary input or output path.
+func (a *App) CreateArchive(protected bool, password, confirm string) (string, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.source == "" {
+		return "", errors.New("Сначала выберите файл или папку.")
+	}
+	password, err := createPassword(protected, password, confirm)
+	if err != nil {
+		return "", err
+	}
+	dest, err := wr.SaveFileDialog(a.ctx, wr.SaveDialogOptions{
+		Title: "Сохранить ZIP-архив", DefaultDirectory: filepath.Dir(a.source),
+		DefaultFilename: filepath.Base(a.source) + ".zip",
+		Filters:         []wr.FileFilter{{DisplayName: "ZIP-архивы (*.zip)", Pattern: "*.zip"}},
+	})
+	if err != nil || dest == "" {
+		return "", err
+	}
+	if filepath.Ext(dest) == "" {
+		dest += ".zip"
+	}
+	if !strings.EqualFold(filepath.Ext(dest), ".zip") {
+		return "", errors.New("Имя архива должно заканчиваться на .zip.")
+	}
+	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
+	defer cancel()
+	if err := zipengine.CreateWithPassword(ctx, a.source, dest, password); err != nil {
+		return "", err
+	}
+	return dest, nil
+}
+
+func (a *App) Verify(password string) error {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.current == nil {
@@ -112,9 +201,13 @@ func (a *App) Verify() error {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
 	defer cancel()
-	return zipengine.Test(ctx, a.current.Path)
+	return zipengine.TestWithPassword(ctx, a.current.Path, password)
 }
 func extractNew(ctx context.Context, p string) (string, error) {
+	return extractNewWithPassword(ctx, p, "")
+}
+
+func extractNewWithPassword(ctx context.Context, p, password string) (string, error) {
 	base := strings.TrimSuffix(p, filepath.Ext(p)) + " - распаковано"
 	for n := 1; n <= 10000; n++ {
 		d := base
@@ -126,14 +219,14 @@ func extractNew(ctx context.Context, p string) (string, error) {
 		} else if !errors.Is(e, os.ErrNotExist) {
 			return "", e
 		}
-		if e := zipengine.Extract(ctx, p, d); e != nil {
+		if e := zipengine.ExtractWithPassword(ctx, p, d, password); e != nil {
 			return "", e
 		}
 		return d, nil
 	}
 	return "", errors.New("Слишком много папок с таким именем.")
 }
-func (a *App) Extract() (string, error) {
+func (a *App) Extract(password string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.current == nil {
@@ -141,7 +234,7 @@ func (a *App) Extract() (string, error) {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
 	defer cancel()
-	return extractNew(ctx, a.current.Path)
+	return extractNewWithPassword(ctx, a.current.Path, password)
 }
 func main() {
 	f, e := fs.Sub(files, "frontend")

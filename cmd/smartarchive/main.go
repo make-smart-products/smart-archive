@@ -10,7 +10,7 @@ import (
 	"github.com/make-smart-products/smart-archive/internal/zipengine"
 )
 
-const usage = "Smart Archive 0.1.0 (ZIP, Windows x64)\n  smartarchive create <source-directory> <new.zip>\n  smartarchive list <archive.zip>\n  smartarchive test <archive.zip>\n  smartarchive extract <archive.zip> <new-directory>\n"
+const usage = "Smart Archive 0.3.0 (ZIP, Windows x64)\n  smartarchive create <source-file-or-directory> <new.zip>\n  smartarchive list <archive.zip>\n  smartarchive test <archive.zip>\n  smartarchive extract <archive.zip> <new-directory>\n"
 
 func run(ctx context.Context, args []string, out, stderr io.Writer) int {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {

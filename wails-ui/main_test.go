@@ -68,3 +68,18 @@ func TestRoundTrip(t *testing.T) {
 		t.Fatal("published damaged folder")
 	}
 }
+
+func TestCreatePasswordValidation(t *testing.T) {
+	if password, err := createPassword(false, "ignore", "different"); err != nil || password != "" {
+		t.Fatal("ordinary ZIP must not use a password")
+	}
+	if _, err := createPassword(true, "valid test pass", "different test pass"); err == nil {
+		t.Fatal("password mismatch accepted")
+	}
+	if _, err := createPassword(true, "", ""); err == nil {
+		t.Fatal("empty password accepted")
+	}
+	if password, err := createPassword(true, " тестовая фраза ", " тестовая фраза "); err != nil || password != " тестовая фраза " {
+		t.Fatal("valid password changed")
+	}
+}
