@@ -3,29 +3,31 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self' data:; object-src 'none'; base-uri 'none'">
 <title>Smart Archive</title><link rel="stylesheet" href="/style.css"><script defer src="/ui.js"></script></head>
 <body>
-<header><span class="logo" aria-hidden="true">SA</span><div><h1>Smart Archive</h1><p>ZIP · создание, просмотр и распаковка</p></div><span class="chip">Windows · 0.3</span></header>
+<header><span class="logo" aria-hidden="true">SA</span><div><h1>Smart Archive</h1><p>ZIP и RAR · создание, просмотр и распаковка</p></div><span class="chip">Windows · 0.4</span></header>
 <main>
 <nav class="tabs" aria-label="Режим"><button id="tab-open" aria-pressed="true">Открыть архив</button><button id="tab-create" class="secondary" aria-pressed="false">Создать архив</button></nav>
 <div id="open-view">
-<section class="archive"><div><h2 id="archive-name">Выберите архив</h2><span id="archive-path">При первом открытии диалог начнётся с папки «Загрузки».</span></div><button id="open">Открыть ZIP</button></section>
-<section class="panel" aria-label="Содержимое архива"><div class="bar"><h2>Содержимое <small id="count"></small></h2><div class="actions"><button id="verify" class="secondary" disabled>Проверить ZIP</button><button id="extract" disabled>Распаковать рядом</button></div></div>
-<div id="read-fields" class="fields" hidden><label for="read-password">Пароль архива</label><input id="read-password" type="password" maxlength="1024" autocomplete="off" spellcheck="false"></div>
+<section class="archive"><div><h2 id="archive-name">Выберите архив</h2><span id="archive-path">При первом открытии диалог начнётся с папки «Загрузки».</span></div><button id="open">Выбрать ZIP или RAR</button></section>
+<section class="panel" aria-label="Содержимое архива"><div class="bar"><h2>Содержимое <small id="count"></small></h2><div class="actions"><button id="verify" class="secondary" disabled>Проверить архив</button><button id="extract" disabled>Распаковать рядом</button></div></div>
+<div id="read-fields" class="fields" hidden><label for="read-password">Пароль архива</label><input id="read-password" type="password" maxlength="1024" autocomplete="off" spellcheck="false"><button id="unlock" class="secondary" hidden>Показать содержимое RAR</button></div>
 <div id="empty" class="empty">Список файлов появится после выбора ZIP.</div>
 <div id="table-wrap" class="scroll" hidden><table><thead><tr><th>Имя в архиве</th><th>Тип</th><th class="num">Размер</th></tr></thead><tbody id="entries"></tbody></table></div><button id="more" class="secondary" hidden>Показать ещё</button></section>
 </div>
 <section id="create-view" class="panel create" aria-label="Создание ZIP" hidden>
-<h2>Новый ZIP</h2>
+<h2>Новый архив</h2>
+<div class="format-row"><label for="create-format">Формат</label><select id="create-format"><option value="zip">ZIP</option><option value="rar">RAR</option></select></div>
+<p id="rar-hint" hidden></p>
 <p>Выберите один файл или папку. Существующие архивы не перезаписываются.</p>
 <div class="actions"><button id="pick-file" class="secondary">Выбрать файл</button><button id="pick-folder" class="secondary">Выбрать папку</button></div>
 <p id="source-path">Ничего не выбрано</p>
-<label class="protect-option"><input id="protect" type="checkbox"> Защитить паролем (AES-256)</label>
+<label class="protect-option" id="protect-option"><input id="protect" type="checkbox"> Защитить паролем (AES-256)</label>
 <div id="write-fields" class="fields" hidden>
 <label for="new-password">Пароль (от 12 символов)</label><input id="new-password" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false">
 <label for="confirm-password">Повторите пароль</label><input id="confirm-password" type="password" maxlength="1024" autocomplete="new-password" spellcheck="false">
 <p>Пароль защищает содержимое файлов, не их имена. Для распаковки используйте Smart Archive или 7-Zip.</p>
 </div>
-<button id="create" disabled>Сохранить ZIP</button>
+<button id="create" disabled>Сохранить архив</button>
 </section>
-<section id="status" class="status" role="status" aria-live="polite">Выберите, что сделать с ZIP.</section>
-<footer>ZIP без пароля и WinZip AES-256. Не запускайте извлечённые программы из неизвестных источников.</footer>
+<section id="status" class="status" role="status" aria-live="polite">Выберите, что сделать с архивом.</section>
+<footer>ZIP и RAR. Для создания RAR необходим WinRAR. Не запускайте извлечённые программы из неизвестных источников.</footer>
 </main></body></html>

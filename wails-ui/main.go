@@ -30,6 +30,8 @@ type Archive struct {
 	Entries   []zipengine.Entry
 	Count     int
 	Encrypted bool
+	Locked    bool
+	Format    string
 }
 type App struct {
 	ctx     context.Context
@@ -55,28 +57,43 @@ func downloads() string {
 	return ""
 }
 func readArchive(ctx context.Context, p string) (*Archive, error) {
+	return readArchivePassword(ctx, p, "")
+}
+
+func readArchivePassword(ctx context.Context, p, password string) (*Archive, error) {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Minute)
+	defer cancel()
 	a, e := filepath.Abs(p)
 	if e != nil {
 		return nil, e
 	}
-	if !strings.EqualFold(filepath.Ext(a), ".zip") {
-		return nil, errors.New("Поддерживаются только ZIP-архивы.")
+	format := strings.ToLower(strings.TrimPrefix(filepath.Ext(a), "."))
+	if format != "zip" && format != "rar" {
+		return nil, errors.New("Поддерживаются ZIP и RAR.")
 	}
 	st, e := os.Stat(a)
 	if e != nil {
 		return nil, e
 	}
 	if !st.Mode().IsRegular() {
-		return nil, errors.New("Выберите обычный ZIP-файл.")
+		return nil, errors.New("Выберите обычный файл архива.")
 	}
-	entries, e := zipengine.List(ctx, a)
+	var entries []zipengine.Entry
+	if format == "rar" {
+		entries, e = zipengine.ListRAR(ctx, a, password)
+		if errors.Is(e, zipengine.ErrPasswordRequired) && password == "" {
+			return &Archive{Path: a, Name: filepath.Base(a), Format: format, Encrypted: true, Locked: true, Entries: []zipengine.Entry{}}, nil
+		}
+	} else {
+		entries, e = zipengine.List(ctx, a)
+	}
 	if e != nil {
 		return nil, e
 	}
 	if entries == nil {
 		entries = []zipengine.Entry{}
 	}
-	result := &Archive{Path: a, Name: filepath.Base(a), Entries: entries, Count: len(entries)}
+	result := &Archive{Path: a, Name: filepath.Base(a), Entries: entries, Count: len(entries), Format: format}
 	for _, entry := range entries {
 		result.Encrypted = result.Encrypted || entry.Encrypted
 	}
@@ -99,7 +116,7 @@ func (a *App) InitialArchive() (*Archive, error) {
 func (a *App) ChooseArchive() (*Archive, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
-	p, e := wr.OpenFileDialog(a.ctx, wr.OpenDialogOptions{Title: "Выберите ZIP-архив", DefaultDirectory: downloads(), Filters: []wr.FileFilter{{DisplayName: "ZIP-архивы (*.zip)", Pattern: "*.zip"}}})
+	p, e := wr.OpenFileDialog(a.ctx, wr.OpenDialogOptions{Title: "Выберите архив ZIP или RAR", DefaultDirectory: downloads(), Filters: []wr.FileFilter{{DisplayName: "ZIP и RAR (*.zip; *.rar)", Pattern: "*.zip;*.rar"}}})
 	if e != nil || p == "" {
 		return nil, e
 	}
@@ -110,6 +127,26 @@ func (a *App) ChooseArchive() (*Archive, error) {
 	a.current = v
 	return v, nil
 }
+
+// UnlockArchive displays metadata for a protected RAR without retaining the password.
+func (a *App) UnlockArchive(password string) (*Archive, error) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.current == nil || a.current.Format != "rar" {
+		return nil, errors.New("сначала откройте RAR")
+	}
+	if password == "" {
+		return nil, zipengine.ErrPasswordRequired
+	}
+	v, err := readArchivePassword(a.ctx, a.current.Path, password)
+	if err != nil {
+		return nil, err
+	}
+	a.current = v
+	return v, nil
+}
+
+func (a *App) CanCreateRAR() bool { return zipengine.CanCreateRAR() }
 
 // ChooseSource confines creation to a source selected through Windows' dialog.
 func (a *App) ChooseSource(folder bool) (string, error) {
@@ -161,33 +198,51 @@ func createPassword(protected bool, password, confirm string) (string, error) {
 
 // CreateArchive saves to a native file-picker destination. The backend never
 // trusts the WebView to choose an arbitrary input or output path.
-func (a *App) CreateArchive(protected bool, password, confirm string) (string, error) {
+func (a *App) CreateArchive(format string, protected bool, password, confirm string) (string, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	if a.source == "" {
 		return "", errors.New("Сначала выберите файл или папку.")
 	}
+	if format != "zip" && format != "rar" {
+		return "", errors.New("выберите формат ZIP или RAR")
+	}
+	if format == "rar" {
+		if protected {
+			return "", errors.New("создание RAR с паролем пока недоступно; выберите ZIP")
+		}
+		if !zipengine.CanCreateRAR() {
+			return "", zipengine.ErrWinRARNeeded
+		}
+	}
+	ext := "." + format
+	label := strings.ToUpper(format)
 	password, err := createPassword(protected, password, confirm)
 	if err != nil {
 		return "", err
 	}
 	dest, err := wr.SaveFileDialog(a.ctx, wr.SaveDialogOptions{
-		Title: "Сохранить ZIP-архив", DefaultDirectory: filepath.Dir(a.source),
-		DefaultFilename: filepath.Base(a.source) + ".zip",
-		Filters:         []wr.FileFilter{{DisplayName: "ZIP-архивы (*.zip)", Pattern: "*.zip"}},
+		Title: "Сохранить архив " + label, DefaultDirectory: filepath.Dir(a.source),
+		DefaultFilename: filepath.Base(a.source) + ext,
+		Filters:         []wr.FileFilter{{DisplayName: label + "-архивы (*" + ext + ")", Pattern: "*" + ext}},
 	})
 	if err != nil || dest == "" {
 		return "", err
 	}
 	if filepath.Ext(dest) == "" {
-		dest += ".zip"
+		dest += ext
 	}
-	if !strings.EqualFold(filepath.Ext(dest), ".zip") {
-		return "", errors.New("Имя архива должно заканчиваться на .zip.")
+	if !strings.EqualFold(filepath.Ext(dest), ext) {
+		return "", fmt.Errorf("имя архива должно заканчиваться на %s", ext)
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
 	defer cancel()
-	if err := zipengine.CreateWithPassword(ctx, a.source, dest, password); err != nil {
+	if format == "rar" {
+		err = zipengine.CreateRAR(ctx, a.source, dest)
+	} else {
+		err = zipengine.CreateWithPassword(ctx, a.source, dest, password)
+	}
+	if err != nil {
 		return "", err
 	}
 	return dest, nil
@@ -201,6 +256,9 @@ func (a *App) Verify(password string) error {
 	}
 	ctx, cancel := context.WithTimeout(a.ctx, 15*time.Minute)
 	defer cancel()
+	if a.current.Format == "rar" {
+		return zipengine.TestRAR(ctx, a.current.Path, password)
+	}
 	return zipengine.TestWithPassword(ctx, a.current.Path, password)
 }
 func extractNew(ctx context.Context, p string) (string, error) {
@@ -219,8 +277,14 @@ func extractNewWithPassword(ctx context.Context, p, password string) (string, er
 		} else if !errors.Is(e, os.ErrNotExist) {
 			return "", e
 		}
-		if e := zipengine.ExtractWithPassword(ctx, p, d, password); e != nil {
-			return "", e
+		var err error
+		if strings.EqualFold(filepath.Ext(p), ".rar") {
+			err = zipengine.ExtractRAR(ctx, p, d, password)
+		} else {
+			err = zipengine.ExtractWithPassword(ctx, p, d, password)
+		}
+		if err != nil {
+			return "", err
 		}
 		return d, nil
 	}
