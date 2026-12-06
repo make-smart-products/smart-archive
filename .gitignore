@@ -1,0 +1,9 @@
+/dist/
+/wails-ui/dist/
+*.exe
+*.zip
+*.7z
+*.rar
+*.log
+.env
+.env.*
